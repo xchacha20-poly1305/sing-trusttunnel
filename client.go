@@ -134,8 +134,9 @@ func (c *Client) h2RoundTripper(tlsConfig tls.Config) {
 			}
 			return c.connTracker.track(tlsConn), nil
 		},
-		AllowHTTP:       false,
-		IdleConnTimeout: DefaultSessionTimeout,
+		AllowHTTP:          false,
+		DisableCompression: true,
+		IdleConnTimeout:    DefaultSessionTimeout,
 	}
 	c.wrapError = baderror.WrapH2
 }
