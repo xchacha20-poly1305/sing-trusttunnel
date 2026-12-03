@@ -45,7 +45,7 @@ func (c *Client) quicRoundTripper(tlsConfig tls.Config, congestionControlName st
 			}
 			// What http3 do for tls config: set SNI and set ALPN.
 			// We have already done.
-			quicConn, err := qtls.DialEarly(ctx, conn, tlsConfig, cfg)
+			quicConn, err := qtls.DialEarly(ctx, conn, tlsConfig, cfg, nil)
 			if err != nil {
 				_ = conn.Close()
 				return nil, err
@@ -79,7 +79,7 @@ func (s *Service) configHTTP3Server(tlsConfig tls.ServerConfig, packetConn net.P
 		MaxIdleTimeout:     DefaultQuicMaxIdleTimeout,
 		MaxIncomingStreams: 1 << 60,
 		Allow0RTT:          true,
-	})
+	}, qtls.ListenOptions{})
 	if err != nil {
 		return err
 	}
