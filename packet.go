@@ -5,6 +5,7 @@ import (
 	"math"
 	"net"
 	"net/netip"
+	"sync"
 
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
@@ -189,6 +190,29 @@ var (
 
 type serverUDPConn struct {
 	udpConn
+	sourceAccess  sync.Mutex
+	clientSources map[netip.AddrPort]netip.AddrPort
+	lastSource    netip.AddrPort
+}
+
+func (s *serverUDPConn) recordClientSource(destination M.Socksaddr, source netip.AddrPort) {
+	s.sourceAccess.Lock()
+	defer s.sourceAccess.Unlock()
+	if destination.IsIP() {
+		s.clientSources[destination.Unwrap().AddrPort()] = source
+	}
+	s.lastSource = source
+}
+
+func (s *serverUDPConn) lookupClientSource(source M.Socksaddr) netip.AddrPort {
+	s.sourceAccess.Lock()
+	defer s.sourceAccess.Unlock()
+	if source.IsIP() && s.clientSources != nil {
+		if recorded, loaded := s.clientSources[source.Unwrap().AddrPort()]; loaded {
+			return recorded
+		}
+	}
+	return s.lastSource
 }
 
 func (s *serverUDPConn) FrontHeadroom() int {
@@ -249,11 +273,11 @@ func (s *serverUDPConn) readPacketFromClient(buffer *buf.Buffer) (destination M.
 	common.Must1(header.Read(sourceAddressBuffer[:]))
 	var sourcePort uint16
 	common.Must(binary.Read(header, binary.BigEndian, &sourcePort))
-	_ = sourcePort
 	var destinationAddressBuffer [16]byte
 	common.Must1(header.Read(destinationAddressBuffer[:]))
 	destination.Addr = parse16BytesIP(destinationAddressBuffer)
 	common.Must(binary.Read(header, binary.BigEndian, &destination.Port))
+	s.recordClientSource(destination, netip.AddrPortFrom(netip.AddrFrom16(sourceAddressBuffer), sourcePort))
 	var appNameLen uint8
 	common.Must(binary.Read(header, binary.BigEndian, &appNameLen))
 	if appNameLen > 0 {
@@ -281,8 +305,7 @@ func (s *serverUDPConn) writePacketToClient(buffer *buf.Buffer, source M.Socksad
 	headerLen := serverPacketHeaderFixedLen
 	lengthField := uint32(packetAddressPortLen + packetAddressPortLen + payloadLen)
 	sourceAddress := buildPaddingIP(source.Addr)
-	var destinationAddress [16]byte
-	var destinationPort uint16
+	clientSource := s.lookupClientSource(source)
 	var (
 		header         *buf.Buffer
 		headerInBuffer bool
@@ -298,8 +321,8 @@ func (s *serverUDPConn) writePacketToClient(buffer *buf.Buffer, source M.Socksad
 	common.Must(binary.Write(header, binary.BigEndian, lengthField))
 	common.Must1(header.Write(sourceAddress[:]))
 	common.Must(binary.Write(header, binary.BigEndian, source.Port))
-	common.Must1(header.Write(destinationAddress[:]))
-	common.Must(binary.Write(header, binary.BigEndian, destinationPort))
+	common.Must1(header.Write(clientSource.Addr().AsSlice()))
+	common.Must(binary.Write(header, binary.BigEndian, clientSource.Port()))
 	if !headerInBuffer {
 		_, err := s.writer.Write(header.Bytes())
 		if err != nil {

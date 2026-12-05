@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -206,6 +207,7 @@ func (s *Service) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 					created:   make(chan struct{}),
 				},
 			},
+			clientSources: make(map[netip.AddrPort]netip.AddrPort),
 		}
 		conn.setUp(request.Body, nil)
 		firstPacket := buf.NewPacket()
