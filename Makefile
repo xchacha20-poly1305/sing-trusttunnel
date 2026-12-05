@@ -19,3 +19,6 @@ lint_install:
 
 test:
 	go test -v -tags "with_quic" ./...
+
+test-e2e:
+	go test -v -timeout 10m -tags "with_quic,e2e" ./e2e/...
