@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	Version                 = "v0.4.0-beta.1"
+	Version                 = "v0.4.0-beta.2"
 	UDPMagicAddress         = "_udp2"
 	ICMPMagicAddress        = "_icmp"
 	HealthCheckMagicAddress = "_check"
