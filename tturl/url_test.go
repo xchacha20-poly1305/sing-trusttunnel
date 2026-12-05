@@ -781,11 +781,14 @@ func TestBuild_VersionRaisedByFeatures(t *testing.T) {
 		{name: "draft fields only", modify: func(*URL) {}, version: Version1},
 		{name: "name", modify: func(u *URL) { u.Name = "Acme VPN" }, version: Version1},
 		{name: "dns upstreams", modify: func(u *URL) { u.DNSUpstreams = []string{"1.1.1.1"} }, version: Version1},
-		{name: "subscription url", modify: func(u *URL) { u.SubscriptionURL = testSubscriptionURL }, version: Version2},
-		{name: "subscription url with name", modify: func(u *URL) { u.Name = "Acme VPN"; u.SubscriptionURL = testSubscriptionURL }, version: Version2},
-		{name: "tls profile", modify: func(u *URL) { u.TLSProfile = new(TLSProfileChrome) }, version: Version2},
+		{name: "subscription url with static fallback", modify: func(u *URL) { u.SubscriptionURL = testSubscriptionURL }, version: Version1},
+		{name: "subscription url with name", modify: func(u *URL) { u.Name = "Acme VPN"; u.SubscriptionURL = testSubscriptionURL }, version: Version1},
+		{name: "client random auth key", modify: func(u *URL) { u.ClientRandomAuthKey = []byte{0xaa, 0xbb} }, version: Version1},
+		{name: "tls profile", modify: func(u *URL) { u.TLSProfile = new(TLSProfileChrome) }, version: Version1},
+		{name: "subscription url with partial static fields", modify: func(u *URL) { u.Username = ""; u.Password = ""; u.SubscriptionURL = testSubscriptionURL }, version: Version2},
+		{name: "subscription only", modify: func(u *URL) { *u = URL{SubscriptionURL: testSubscriptionURL} }, version: Version2},
 		{name: "explicit version kept", modify: func(u *URL) { u.Version = Version2 }, version: Version2},
-		{name: "explicit version raised", modify: func(u *URL) { u.Version = Version1; u.SubscriptionURL = testSubscriptionURL }, version: Version2},
+		{name: "explicit version raised", modify: func(u *URL) { u.Version = Version1; u.Password = ""; u.SubscriptionURL = testSubscriptionURL }, version: Version2},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -833,6 +836,23 @@ func TestParse_V1LinkWithRequiredFieldsAccepted(t *testing.T) {
 	require.Empty(t, parsed.SubscriptionURL)
 }
 
+func TestParse_V1LinkWithSubscriptionURL(t *testing.T) {
+	t.Parallel()
+	builder := bytes.NewBuffer(nil)
+	common.Must(writeTLV(builder, TagVersion, Version1))
+	common.Must(writeTLV(builder, TagHostname, "vpn.example.com"))
+	common.Must(writeTLV(builder, TagAddresses, "1.2.3.4:443"))
+	common.Must(writeTLV(builder, TagUsername, "alice"))
+	common.Must(writeTLV(builder, TagPassword, "s3cret"))
+	common.Must(writeTLV(builder, TagSubscriptionURL, testSubscriptionURL))
+
+	parsed, err := Parse(Schema + "://?" + base64.RawURLEncoding.EncodeToString(builder.Bytes()))
+	require.NoError(t, err)
+	require.Equal(t, Version1, parsed.Version)
+	require.Equal(t, "vpn.example.com", parsed.Hostname)
+	require.Equal(t, testSubscriptionURL, parsed.SubscriptionURL)
+}
+
 func TestBuild_SubscriptionOnly(t *testing.T) {
 	t.Parallel()
 	url := URL{SubscriptionURL: testSubscriptionURL}
@@ -871,7 +891,7 @@ func TestRoundTrip_FullConfigWithSubscriptionURL(t *testing.T) {
 
 	// Subscription URL and all static fallback fields survive the roundtrip.
 	expected := original
-	expected.Version = Version2
+	expected.Version = Version1
 	expected.UpstreamProtocol = UpstreamProtocolHTTP2
 	require.Equal(t, &expected, parsed)
 }

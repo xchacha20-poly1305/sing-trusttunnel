@@ -421,13 +421,9 @@ func (u URL) requireValid() error {
 }
 
 func (u URL) lowestVersion() byte {
-	if u.SubscriptionURL != "" || len(u.ClientRandomAuthKey) > 0 || u.TLSProfile != nil {
+	if u.Hostname == "" || len(u.Addresses) == 0 || u.Username == "" || u.Password == "" {
 		return Version2
 	}
-	/*if u.Name != "" || len(u.DNSUpstreams) > 0 {
-		return Version1
-	}
-	return Version0*/
 	return Version1
 }
 
