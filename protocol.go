@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
-	"sync"
 	"time"
 
 	"github.com/sagernet/sing/common"
@@ -58,61 +57,33 @@ func buildPaddingIP(addr netip.Addr) (buffer [16]byte) {
 	return buffer
 }
 
+var _ net.Conn = (*httpConn)(nil)
+
 type httpConn struct {
 	writer    io.Writer
 	flusher   http.Flusher
-	wrapError func(error) error
-	closeHook func()
-	created   chan struct{}
-
-	// access guards that body arrives only when the stream is set up, which may happen after Closing.
-	access    sync.Mutex
-	closed    bool
 	body      io.ReadCloser
-	createErr error
+	wrapError func(error) error
 }
 
-func (h *httpConn) setUp(body io.ReadCloser, err error) {
-	h.access.Lock()
-	closed := h.closed
-	if !closed {
-		h.body = body
-	} else if err == nil {
-		err = net.ErrClosed
-	}
-	h.createErr = err
-	h.access.Unlock()
-	close(h.created)
-	if closed {
-		_ = common.Close(body)
-	}
+func (h *httpConn) Read(b []byte) (n int, err error) {
+	n, err = h.body.Read(b)
+	return n, h.wrapError(err)
 }
 
-func (h *httpConn) waitCreated() error {
-	<-h.created
-	return h.createErr
-}
-
-func (h *httpConn) Close() error {
-	if h.closeHook != nil {
-		h.closeHook()
-	}
-	h.access.Lock()
-	h.closed = true
-	body := h.body
-	h.access.Unlock()
-	return common.Close(
-		h.writer,
-		body,
-	)
-}
-
-func (h *httpConn) writeFlush(p []byte) (n int, err error) {
-	n, err = h.writer.Write(p)
+func (h *httpConn) Write(b []byte) (n int, err error) {
+	n, err = h.writer.Write(b)
 	if h.flusher != nil {
 		h.flusher.Flush()
 	}
 	return n, h.wrapError(err)
+}
+
+func (h *httpConn) Close() error {
+	return common.Close(
+		h.writer,
+		h.body,
+	)
 }
 
 func (h *httpConn) LocalAddr() net.Addr {
@@ -133,24 +104,4 @@ func (h *httpConn) SetReadDeadline(t time.Time) error {
 
 func (h *httpConn) SetWriteDeadline(t time.Time) error {
 	return os.ErrInvalid
-}
-
-var _ net.Conn = (*tcpConn)(nil)
-
-type tcpConn struct {
-	httpConn
-}
-
-func (t *tcpConn) Read(b []byte) (n int, err error) {
-	err = t.waitCreated()
-	if err != nil {
-		return 0, err
-	}
-	n, err = t.body.Read(b)
-	err = t.wrapError(err)
-	return
-}
-
-func (t *tcpConn) Write(b []byte) (int, error) {
-	return t.writeFlush(b)
 }

@@ -5,7 +5,6 @@ package trusttunnel
 import (
 	"context"
 	"io"
-	"net/http/httptrace"
 	"net/netip"
 	"testing"
 	"time"
@@ -79,28 +78,7 @@ func TestRoundtripQUIC(t *testing.T) {
 	require.Equal(t, payload, got)
 }
 
-func TestQUICRoundTripperReportsGotConn(t *testing.T) {
-	t.Parallel()
-	s := newQUICTestSetup(t, new(N.DefaultDialer))
-
-	gotConn := make(chan struct{}, 1)
-	ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{
-		GotConn: func(httptrace.GotConnInfo) {
-			select {
-			case gotConn <- struct{}{}:
-			default:
-			}
-		},
-	})
-	require.NoError(t, s.client.HealthCheck(ctx))
-	select {
-	case <-gotConn:
-	default:
-		t.Fatal("GotConn was never reported")
-	}
-}
-
 func TestQUICSharedDialLifecycle(t *testing.T) {
 	t.Parallel()
-	testSharedDialLifecycle(t, true)
+	testSharedDialLifecycle(t, newQUICTestSetupWith)
 }

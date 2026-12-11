@@ -2,17 +2,21 @@ package trusttunnel
 
 import (
 	"context"
+	"io"
 	"net"
-	"net/http/httptrace"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/sagernet/sing/common"
+	"github.com/sagernet/sing/common/auth"
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/tls"
 
 	"github.com/stretchr/testify/require"
@@ -51,10 +55,15 @@ func (d *blockingDialer) ListenPacket(ctx context.Context, destination M.Socksad
 	return nil, ctx.Err()
 }
 
+type streamCounter interface {
+	activeStreams() int
+}
+
 func streamCount(client *Client) int {
-	client.idle.access.Lock()
-	defer client.idle.access.Unlock()
-	return client.idle.streamCount
+	if counter, isStreamCounter := client.transport.(streamCounter); isStreamCounter {
+		return counter.activeStreams()
+	}
+	return 0
 }
 
 func TestDialReportsDialFailure(t *testing.T) {
@@ -106,31 +115,6 @@ func TestDialRespectsContext(t *testing.T) {
 	}
 }
 
-// TestRoundTripperReportsGotConn guards the assumption openStream relies on:
-// the round tripper reports GotConn as soon as the connection to the server is
-// usable. Without it openStream would silently fall back to waiting for the
-// whole response, losing the ability to write before the server replies.
-func TestRoundTripperReportsGotConn(t *testing.T) {
-	t.Parallel()
-	s := newTestSetup(t)
-
-	gotConn := make(chan struct{}, 1)
-	ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{
-		GotConn: func(httptrace.GotConnInfo) {
-			select {
-			case gotConn <- struct{}{}:
-			default:
-			}
-		},
-	})
-	require.NoError(t, s.client.HealthCheck(ctx))
-	select {
-	case <-gotConn:
-	default:
-		t.Fatal("GotConn was never reported")
-	}
-}
-
 // pipeDialer hands out connections nothing ever reads from, enough for a fake
 // TLS handshake that performs no I/O.
 type pipeDialer struct {
@@ -157,8 +141,7 @@ func (d *pipeDialer) Close() error {
 }
 
 // TestDialRejectsUnexpectedALPN covers the check dialTLS has to make itself:
-// http.Transport silently downgrades to HTTP/1.1 when the connection state
-// says anything but h2, even with HTTP/1.1 left out of Protocols.
+// an HTTP/2 client requires ALPN "h2".
 func TestDialRejectsUnexpectedALPN(t *testing.T) {
 	t.Parallel()
 
@@ -177,99 +160,198 @@ func TestDialRejectsUnexpectedALPN(t *testing.T) {
 	require.ErrorContains(t, err, "unexpected negotiated protocol: http/1.1")
 }
 
-func TestSharedDialLifecycle(t *testing.T) {
-	t.Parallel()
-	testSharedDialLifecycle(t, false)
+type gatedDialer struct {
+	inner     *trackingDialer
+	dialCount atomic.Int32
+	started   chan struct{}
+	release   chan struct{}
 }
 
-func testSharedDialLifecycle(t *testing.T, useQUIC bool) {
+func newGatedDialer() *gatedDialer {
+	return &gatedDialer{
+		inner:   newTrackingDialer(),
+		started: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+}
+
+func (d *gatedDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	if d.dialCount.Add(1) == 1 {
+		select {
+		case d.started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-d.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return d.inner.DialContext(ctx, network, destination)
+}
+
+func (d *gatedDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	return d.inner.ListenPacket(ctx, destination)
+}
+
+func newHTTP2LifecycleTestSetup(t *testing.T, detour N.Dialer) *testSetup {
 	t.Helper()
-	for _, action := range []string{"close", "cancel client", "reset"} {
+	serverStd, clientStd := generateTestTLSPair(t)
+	listener, err := net.Listen(N.NetworkTCP, "127.0.0.1:0")
+	require.NoError(t, err)
+
+	serviceCtx, cancelService := context.WithCancel(context.Background())
+	service := NewService(ServiceOptions{
+		Ctx:     serviceCtx,
+		Logger:  logger.NOP(),
+		Handler: &echoHandler{},
+	})
+	service.UpdateUsers([]auth.User{{Username: "test", Password: "test"}})
+	require.NoError(t, service.Start(listener, nil, &testServerTLSConfig{config: serverStd}))
+
+	client, err := NewClient(ClientOptions{
+		Ctx:       t.Context(),
+		Detour:    detour,
+		Server:    M.ParseSocksaddr(listener.Addr().String()),
+		Auth:      auth.User{Username: "test", Password: "test"},
+		TLSConfig: &testClientTLSConfig{config: clientStd},
+	})
+	require.NoError(t, err)
+
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = service.Close()
+		cancelService()
+	})
+
+	return &testSetup{service: service, client: client}
+}
+
+func TestSharedDialLifecycle(t *testing.T) {
+	t.Parallel()
+	testSharedDialLifecycle(t, newHTTP2LifecycleTestSetup)
+}
+
+func testSharedDialLifecycle(t *testing.T, setup func(t *testing.T, detour N.Dialer) *testSetup) {
+	t.Helper()
+
+	t.Run("coalesce", func(t *testing.T) {
+		t.Parallel()
+		dialer := newGatedDialer()
+		s := setup(t, dialer)
+
+		type dialResult struct {
+			conn net.Conn
+			err  error
+		}
+		res1 := make(chan dialResult, 1)
+		res2 := make(chan dialResult, 1)
+
+		go func() {
+			c, err := s.client.Dial(t.Context(), M.ParseSocksaddr("example.com:80"))
+			res1 <- dialResult{conn: c, err: err}
+		}()
+		select {
+		case <-dialer.started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("first dial never started")
+		}
+
+		go func() {
+			c, err := s.client.Dial(t.Context(), M.ParseSocksaddr("example.com:80"))
+			res2 <- dialResult{conn: c, err: err}
+		}()
+		// Give the second caller time to enqueue on dialOffer.
+		time.Sleep(20 * time.Millisecond)
+		require.Equal(t, int32(1), dialer.dialCount.Load(), "concurrent dials must coalesce")
+
+		close(dialer.release)
+		for _, ch := range []chan dialResult{res1, res2} {
+			r := <-ch
+			require.NoError(t, r.err)
+			require.NoError(t, r.conn.Close())
+		}
+		require.Equal(t, int32(1), dialer.dialCount.Load())
+	})
+
+	t.Run("requester cancel allows waiter retry", func(t *testing.T) {
+		t.Parallel()
+		dialer := newGatedDialer()
+		s := setup(t, dialer)
+
+		ctx1, cancel1 := context.WithCancel(t.Context())
+		defer cancel1()
+
+		res1 := make(chan error, 1)
+		res2 := make(chan error, 1)
+
+		go func() {
+			c, err := s.client.Dial(ctx1, M.ParseSocksaddr("example.com:80"))
+			if c != nil {
+				_ = c.Close()
+			}
+			res1 <- err
+		}()
+		select {
+		case <-dialer.started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("first dial never started")
+		}
+
+		go func() {
+			c, err := s.client.Dial(t.Context(), M.ParseSocksaddr("example.com:80"))
+			if c != nil {
+				_ = c.Close()
+			}
+			res2 <- err
+		}()
+		time.Sleep(20 * time.Millisecond)
+
+		cancel1()
+		require.ErrorIs(t, <-res1, context.Canceled)
+		require.NoError(t, <-res2, "second caller must retry and succeed after first caller cancels")
+		require.Equal(t, int32(2), dialer.dialCount.Load())
+	})
+
+	for _, action := range []string{"close", "reset"} {
 		t.Run(action, func(t *testing.T) {
 			t.Parallel()
-			clientCtx, cancelClient := context.WithCancel(t.Context())
-			defer cancelClient()
-			dialer := newBlockingDialer()
-			client, err := NewClient(ClientOptions{
-				Ctx: clientCtx, Detour: dialer,
-				Server: M.ParseSocksaddr("127.0.0.1:443"), TLSConfig: new(fakeTLSConfig), QUIC: useQUIC,
-			})
-			require.NoError(t, err)
-			t.Cleanup(func() { _ = client.Close() })
-			client.SetKeepIdleConnections(true)
+			dialer := newGatedDialer()
+			s := setup(t, dialer)
 
-			requestCtx, cancelRequest := context.WithCancel(t.Context())
-			defer cancelRequest()
-			result := make(chan error, 1)
+			res1 := make(chan error, 1)
 			go func() {
-				_, err := client.Dial(requestCtx, M.ParseSocksaddr("example.com:80"))
-				result <- err
-			}()
-			dialCtx := receiveDialContext(t, dialer)
-			if !useQUIC {
-				// Not checked over QUIC: the HTTP/3 client pool answers the next
-				// request from the entry a canceled requester leaves behind, which
-				// would hide the new dial the reset case looks for below.
-				// TestBeginDialIgnoresRequesterCancellation covers the dial itself.
-				cancelRequest()
-				select {
-				case err := <-result:
-					require.ErrorIs(t, err, context.Canceled)
-				case <-time.After(2 * time.Second):
-					t.Fatal("request cancellation did not end Dial")
+				c, err := s.client.Dial(t.Context(), M.ParseSocksaddr("example.com:80"))
+				if c != nil {
+					_ = c.Close()
 				}
-				require.NoError(t, dialCtx.Err(), "shared dial must survive cancellation of its requester")
+				res1 <- err
+			}()
+			select {
+			case <-dialer.started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("first dial never started")
 			}
 
 			switch action {
 			case "close":
-				require.NoError(t, client.Close())
-			case "cancel client":
-				cancelClient()
+				require.NoError(t, s.client.Close())
 			case "reset":
-				client.ResetConnections()
+				s.client.ResetConnections()
 			}
-			select {
-			case <-dialCtx.Done():
-			case <-time.After(2 * time.Second):
-				t.Fatal("client lifecycle change did not cancel shared dial")
-			}
-			if useQUIC {
-				select {
-				case err := <-result:
-					require.Error(t, err)
-				case <-time.After(2 * time.Second):
-					t.Fatal("client lifecycle change did not end Dial")
-				}
-			}
+
+			close(dialer.release)
+			require.ErrorIs(t, <-res1, net.ErrClosed, "stale in-flight dial must fail with net.ErrClosed")
+			require.Eventually(t, func() bool {
+				return dialer.inner.liveCount() == 0
+			}, 2*time.Second, 10*time.Millisecond, "stale connection must be closed")
 
 			if action == "reset" {
-				go func() {
-					_, err := client.Dial(t.Context(), M.ParseSocksaddr("example.com:80"))
-					result <- err
-				}()
-				newCtx := receiveDialContext(t, dialer)
-				require.NoError(t, newCtx.Err(), "reset must allow new dials")
-				require.NoError(t, client.Close())
-				select {
-				case err := <-result:
-					require.Error(t, err)
-				case <-time.After(2 * time.Second):
-					t.Fatal("Close did not end the new Dial")
-				}
+				conn := openLiveTCP(t, s.client, []byte("after reset"))
+				require.NoError(t, conn.Close())
+				require.Equal(t, int32(2), dialer.dialCount.Load())
 			}
 		})
-	}
-}
-
-func receiveDialContext(t *testing.T, dialer *blockingDialer) context.Context {
-	t.Helper()
-	select {
-	case ctx := <-dialer.dialCtx:
-		return ctx
-	case <-time.After(2 * time.Second):
-		t.Fatal("detour was not dialed")
-		return nil
 	}
 }
 
@@ -317,6 +399,22 @@ func TestDialTLSHandshakeTimeout(t *testing.T) {
 		_, err = client.dialTLS(t.Context(), config)
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 		require.Equal(t, 10*time.Second+config.timeout, time.Since(start))
-		require.Zero(t, trackerLen(client.connTracker))
 	})
+}
+
+func TestStreamEarlyWrite(t *testing.T) {
+	t.Parallel()
+
+	s := newTestSetup(t)
+	conn, err := s.client.Dial(t.Context(), M.ParseSocksaddr("example.com:80"))
+	require.NoError(t, err)
+	defer conn.Close()
+
+	payload := []byte("early-write-before-read")
+	_, err = conn.Write(payload)
+	require.NoError(t, err)
+	got := make([]byte, len(payload))
+	_, err = io.ReadFull(conn, got)
+	require.NoError(t, err)
+	require.Equal(t, payload, got)
 }

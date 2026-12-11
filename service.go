@@ -200,16 +200,15 @@ func (s *Service) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		}
 		conn := &serverUDPConn{
 			udpConn: udpConn{
-				httpConn: httpConn{
+				Conn: &httpConn{
 					writer:    writer,
 					flusher:   flusher,
+					body:      request.Body,
 					wrapError: wrapErrorFromContext(ctx),
-					created:   make(chan struct{}),
 				},
 			},
 			clientSources: make(map[netip.AddrPort]netip.AddrPort),
 		}
-		conn.setUp(request.Body, nil)
 		firstPacket := buf.NewPacket()
 		destination, err := conn.ReadPacket(firstPacket)
 		if err != nil {
@@ -239,14 +238,13 @@ func (s *Service) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 				flusher.Flush()
 			}
 			conn := &IcmpConn{
-				httpConn{
+				conn: &httpConn{
 					writer:    writer,
 					flusher:   flusher,
+					body:      request.Body,
 					wrapError: wrapErrorFromContext(ctx),
-					created:   make(chan struct{}),
 				},
 			}
-			conn.setUp(request.Body, nil)
 			done := make(chan struct{})
 			s.icmpHandler.NewICMPConnection(ctx, conn, N.OnceClose(func(it error) {
 				close(done)
@@ -265,15 +263,12 @@ func (s *Service) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		if isFlusher {
 			flusher.Flush()
 		}
-		conn := &tcpConn{
-			httpConn{
-				writer:    writer,
-				flusher:   flusher,
-				wrapError: wrapErrorFromContext(ctx),
-				created:   make(chan struct{}),
-			},
+		conn := &httpConn{
+			writer:    writer,
+			flusher:   flusher,
+			body:      request.Body,
+			wrapError: wrapErrorFromContext(ctx),
 		}
-		conn.setUp(request.Body, nil)
 		done := make(chan struct{})
 		s.handler.NewConnectionEx(ctx, conn, M.ParseSocksaddr(request.RemoteAddr), M.ParseSocksaddr(request.Host).Unwrap(), N.OnceClose(func(it error) {
 			close(done)

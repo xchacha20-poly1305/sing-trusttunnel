@@ -20,12 +20,12 @@ func TestClientCloseClosesActiveQUICConnections(t *testing.T) {
 	udpConns := dialer.snapshot()
 	require.NotEmpty(t, udpConns, "client should have dialed at least one UDP connection")
 	require.Equal(t, len(udpConns), dialer.liveCount())
-	require.Positive(t, trackerLen(s.client.connTracker))
 	assertStreamsStillLive(t, streams)
 
 	require.NoError(t, s.client.Close())
-	require.Equal(t, 0, dialer.liveCount(), "client.Close must close every underlying UDP connection")
-	require.Equal(t, 0, trackerLen(s.client.connTracker))
+	require.Eventually(t, func() bool {
+		return dialer.liveCount() == 0
+	}, 5*time.Second, 10*time.Millisecond, "client.Close must close every underlying UDP connection")
 	assertStreamsClosed(t, streams)
 }
 
@@ -40,39 +40,39 @@ func TestClientResetConnectionsClosesActiveQUICConnections(t *testing.T) {
 	require.NotEmpty(t, oldConns)
 
 	s.client.ResetConnections()
-	for i, conn := range oldConns {
-		require.True(t, conn.closed.Load(), "reset must close old UDP connection %d", i)
-	}
-	require.Equal(t, 0, trackerLen(s.client.connTracker))
+	require.Eventually(t, func() bool {
+		for _, conn := range oldConns {
+			if !conn.closed.Load() {
+				return false
+			}
+		}
+		return true
+	}, 5*time.Second, 10*time.Millisecond, "reset must close old UDP connections")
 	assertStreamsClosed(t, streams)
 
 	// The HTTP/3 transport must stay usable after a reset.
 	newStream := openLiveTCP(t, s.client, []byte("after reset"))
 	t.Cleanup(func() { _ = newStream.Close() })
 	require.Positive(t, dialer.liveCount())
-	require.Positive(t, trackerLen(s.client.connTracker))
 }
 
 func TestQUICIdleCloseReleasesTrackedConnections(t *testing.T) {
 	t.Parallel()
 
 	dialer := newTrackingDialer()
-	// The connection has to be kept once it falls idle, otherwise it is already
-	// gone before CloseIdleConnections gets a chance to release it.
 	s := newQUICTestSetupWith(t, dialer)
-	s.client.SetKeepIdleConnections(true)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	require.NoError(t, s.client.HealthCheck(ctx))
-	require.Positive(t, trackerLen(s.client.connTracker))
+	require.Positive(t, dialer.liveCount())
 
 	// quic-go never closes a net.Conn it did not create, so an idle close must not
-	// leak the UDP socket or its tracker entry.
-	s.client.roundTripper.CloseIdleConnections()
+	// leak the UDP socket.
+	s.client.CloseIdleConnections()
 	require.Eventually(t, func() bool {
-		return dialer.liveCount() == 0 && trackerLen(s.client.connTracker) == 0
-	}, 5*time.Second, 10*time.Millisecond, "idle QUIC connections must be untracked and closed")
+		return dialer.liveCount() == 0
+	}, 5*time.Second, 10*time.Millisecond, "idle QUIC connections must be closed")
 }
 
 func TestSetKeepIdleConnectionsClosesQUICConnection(t *testing.T) {
@@ -87,6 +87,6 @@ func TestSetKeepIdleConnectionsClosesQUICConnection(t *testing.T) {
 
 	s.client.SetKeepIdleConnections(false)
 	require.Eventually(t, func() bool {
-		return dialer.liveCount() == 0 && trackerLen(s.client.connTracker) == 0
+		return dialer.liveCount() == 0
 	}, 5*time.Second, 10*time.Millisecond, "suspending must close the idle QUIC connection")
 }

@@ -2,19 +2,15 @@ package trusttunnel
 
 import (
 	"context"
-	"io"
 	"net"
 	"net/http"
-	"net/http/httptrace"
 	"net/netip"
 	"net/url"
 	"runtime"
 	"slices"
-	"sync"
 	"time"
 
 	"github.com/sagernet/sing/common/auth"
-	"github.com/sagernet/sing/common/baderror"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -24,9 +20,13 @@ import (
 	"golang.org/x/net/http2"
 )
 
-type RoundTripper interface {
-	http.RoundTripper
+type transportClient interface {
+	OpenStream(ctx context.Context, request *http.Request, onResponse func()) (net.Conn, error)
+	RoundTrip(ctx context.Context, request *http.Request) (*http.Response, error)
+	SetKeepIdleConnections(keep bool)
 	CloseIdleConnections()
+	ResetConnections()
+	Close() error
 }
 
 type keepSessionKey struct{}
@@ -77,19 +77,16 @@ func NewUserAgentFromAppName(name string) ClientUserAgents {
 }
 
 type Client struct {
-	ctx          context.Context
-	detour       N.Dialer
-	server       M.Socksaddr
-	auth         string
-	roundTripper RoundTripper
-	idle         *idleManager
-	healthCheck  *healthCheckScheduler
-	wrapError    func(error) error
-	userAgents   ClientUserAgents
-	timeFunc     func() time.Time
-	resolveFunc  func(fqdn string) (netip.Addr, error)
-	connTracker  *connTracker
-	cancel       context.CancelFunc
+	ctx         context.Context
+	detour      N.Dialer
+	server      M.Socksaddr
+	auth        string
+	transport   transportClient
+	healthCheck *healthCheckScheduler
+	userAgents  ClientUserAgents
+	timeFunc    func() time.Time
+	resolveFunc func(fqdn string) (netip.Addr, error)
+	cancel      context.CancelFunc
 }
 
 func NewClient(options ClientOptions) (client *Client, err error) {
@@ -110,13 +107,13 @@ func NewClient(options ClientOptions) (client *Client, err error) {
 		} else if !slices.Contains(nextProtos, "h3") {
 			return nil, E.New("require alpn h3")
 		}
-		err = client.quicRoundTripper(options.TLSConfig, options.QUICCongestionControl)
-		if err != nil {
-			return nil, err
-		}
 		client.timeFunc = ntp.TimeFuncFromContext(options.Ctx)
 		if client.timeFunc == nil {
 			client.timeFunc = time.Now
+		}
+		client.transport, err = client.newHTTP3Client(options.TLSConfig, options.QUICCongestionControl)
+		if err != nil {
+			return nil, err
 		}
 	} else {
 		if len(nextProtos) == 0 {
@@ -125,45 +122,23 @@ func NewClient(options ClientOptions) (client *Client, err error) {
 		} else if !slices.Contains(nextProtos, http2.NextProtoTLS) {
 			return nil, E.New("require alpn h2")
 		}
-		client.h2RoundTripper(options.TLSConfig)
+		client.transport = newHTTP2Client(func(ctx context.Context) (net.Conn, error) {
+			return client.dialTLS(ctx, options.TLSConfig)
+		})
 	}
-	client.idle = newIdleManager(client)
 	client.healthCheck = newHealthCheckScheduler(client, options.HealthCheck)
+	client.healthCheck.Start()
 	return client, nil
 }
 
-func (c *Client) h2RoundTripper(tlsConfig tls.Config) {
-	c.connTracker = newConnTracker(c.ctx)
-	protocols := new(http.Protocols)
-	protocols.SetHTTP1(false)
-	protocols.SetHTTP2(true)
-	protocols.SetUnencryptedHTTP2(true) // Before go 1.27, ConnectionState() is not recognized.
-	c.roundTripper = &http.Transport{
-		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return c.dialTLS(ctx, tlsConfig)
-		},
-		Protocols:          protocols,
-		DisableCompression: true,
-		IdleConnTimeout:    DefaultSessionTimeout,
-	}
-	c.wrapError = baderror.WrapH2
-}
-
 func (c *Client) dialTLS(ctx context.Context, tlsConfig tls.Config) (net.Conn, error) {
-	dial := c.connTracker.BeginDial(ctx)
-	defer dial.Cancel()
-	ctx = dial.Context()
 	conn, err := c.detour.DialContext(ctx, N.NetworkTCP, c.server)
 	if err != nil {
 		return nil, err
 	}
-	tracked, err := dial.Track(conn)
+	tlsConn, err := tls.ClientHandshake(ctx, conn, tlsConfig)
 	if err != nil {
-		return nil, err
-	}
-	tlsConn, err := tls.ClientHandshake(ctx, tracked, tlsConfig)
-	if err != nil {
-		_ = tracked.Close()
+		_ = conn.Close()
 		return nil, err
 	}
 	if alpn := tlsConn.ConnectionState().NegotiatedProtocol; alpn != http2.NextProtoTLS {
@@ -173,7 +148,7 @@ func (c *Client) dialTLS(ctx context.Context, tlsConfig tls.Config) (net.Conn, e
 	return tlsConn, nil
 }
 
-func (c *Client) buildRequest(host, userAgent string, body io.ReadCloser) *http.Request {
+func (c *Client) buildRequest(host, userAgent string) *http.Request {
 	header := make(http.Header)
 	header.Add("User-Agent", userAgent)
 	header.Add("Proxy-Authorization", c.auth)
@@ -181,145 +156,72 @@ func (c *Client) buildRequest(host, userAgent string, body io.ReadCloser) *http.
 		Method: http.MethodConnect,
 		URL: &url.URL{
 			Scheme: "https",
-			Host:   c.server.String(), // HTTP/2 reuse connection based on URL.Host
+			Host:   c.server.String(),
 		},
 		Header: header,
-		Body:   body,
 		Host:   host,
 	}
 }
 
-// openStream opens a new stream based on h2/h3. ctx is only for controlling cancel.
-func (c *Client) openStream(ctx context.Context, host string, userAgent string, conn *httpConn) error {
-	pipeReader, pipeWriter := io.Pipe()
-	conn.writer = pipeWriter
-	conn.wrapError = c.wrapError
-	conn.created = make(chan struct{})
-	request := c.buildRequest(host, userAgent, pipeReader)
-	requestCtx, cancel := context.WithCancel(c.ctx)
-	release := c.idle.AddStream(keepSessionFromContext(ctx))
-	finish := sync.OnceFunc(func() {
-		cancel()
-		release()
-	})
-	conn.closeHook = finish
-	established := make(chan error, 1)
-	reportEstablished := func(err error) {
-		select {
-		case established <- err:
-		default:
-		}
-	}
-	requestCtx = httptrace.WithClientTrace(requestCtx, &httptrace.ClientTrace{
-		GotConn: func(_ httptrace.GotConnInfo) {
-			reportEstablished(nil)
-		},
-	})
-	go func() {
-		response, err := c.roundTripper.RoundTrip(request.WithContext(requestCtx))
-		if err != nil {
-			err = c.wrapError(err)
-		} else if response.StatusCode != http.StatusOK {
-			_ = response.Body.Close()
-			err = E.New("unexpected status code: ", response.StatusCode)
-		}
-		reportEstablished(err)
-		if err != nil {
-			_ = pipeWriter.CloseWithError(err)
-			_ = pipeReader.CloseWithError(err)
-			conn.setUp(nil, err)
-			finish()
-			return
-		}
-		c.healthCheck.Postpone()
-		conn.setUp(response.Body, nil)
-	}()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case err := <-established:
-		return err
-	}
-}
-
 func (c *Client) Dial(ctx context.Context, destination M.Socksaddr) (net.Conn, error) {
-	conn := new(tcpConn)
-	err := c.openStream(ctx, destination.String(), c.userAgents.TCPUserAgent, &conn.httpConn)
-	if err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	return conn, nil
+	request := c.buildRequest(destination.String(), c.userAgents.TCPUserAgent)
+	return c.transport.OpenStream(ctx, request, c.healthCheck.Postpone)
 }
 
 func (c *Client) ListenPacket(ctx context.Context) (net.PacketConn, error) {
-	conn := &clientUDPConn{
+	request := c.buildRequest(UDPMagicAddress, c.userAgents.UDPUserAgent)
+	stream, err := c.transport.OpenStream(ctx, request, c.healthCheck.Postpone)
+	if err != nil {
+		return nil, err
+	}
+	return &clientUDPConn{
 		udpConn: udpConn{
+			Conn:        stream,
 			resolveFunc: c.resolveFunc,
 		},
 		appName: c.userAgents.AppName,
-	}
-	err := c.openStream(ctx, UDPMagicAddress, c.userAgents.UDPUserAgent, &conn.httpConn)
-	if err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	return conn, nil
+	}, nil
 }
 
 func (c *Client) ListenICMP(ctx context.Context) (*IcmpConn, error) {
-	conn := new(IcmpConn)
-	err := c.openStream(ctx, ICMPMagicAddress, c.userAgents.ICMPUserAgent, &conn.httpConn)
+	request := c.buildRequest(ICMPMagicAddress, c.userAgents.ICMPUserAgent)
+	stream, err := c.transport.OpenStream(ctx, request, c.healthCheck.Postpone)
 	if err != nil {
-		_ = conn.Close()
 		return nil, err
 	}
-	return conn, nil
+	return &IcmpConn{conn: stream}, nil
 }
 
 func (c *Client) Close() error {
 	c.cancel()
 	c.healthCheck.Stop()
-	var errs []error
-	if err := c.forceCloseAllConnections(); err != nil {
-		errs = append(errs, err)
-	}
-	if closer, isCloser := c.roundTripper.(io.Closer); isCloser {
-		// HTTP/3 Transport
-		if err := closer.Close(); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return E.Errors(errs...)
+	return c.transport.Close()
 }
 
 func (c *Client) ResetConnections() {
-	_ = c.forceCloseAllConnections()
+	c.transport.ResetConnections()
 	c.healthCheck.Postpone()
 }
 
 func (c *Client) SetKeepIdleConnections(keep bool) {
-	c.idle.SetKeep(keep)
+	c.transport.SetKeepIdleConnections(keep)
 	if keep {
 		c.healthCheck.Start()
 		return
 	}
 	c.healthCheck.Stop()
-	c.idle.CloseIdle()
 }
 
 func (c *Client) CloseIdleConnections() {
-	c.idle.CloseIdle()
+	c.transport.CloseIdleConnections()
 }
 
 func (c *Client) HealthCheck(ctx context.Context) error {
-	release := c.idle.AddStream(false)
-	defer release()
 	defer c.healthCheck.Postpone()
-	request := c.buildRequest(HealthCheckMagicAddress, c.userAgents.HealthCheckUserAgent, nil)
-	response, err := c.roundTripper.RoundTrip(request.WithContext(ctx))
+	request := c.buildRequest(HealthCheckMagicAddress, c.userAgents.HealthCheckUserAgent)
+	response, err := c.transport.RoundTrip(ctx, request)
 	if err != nil {
-		return c.wrapError(err)
+		return err
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {

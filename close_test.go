@@ -2,7 +2,6 @@ package trusttunnel
 
 import (
 	"context"
-	"errors"
 	"io"
 	"net"
 	"slices"
@@ -17,96 +16,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestConnTrackerCloseClosesAll(t *testing.T) {
-	t.Parallel()
-
-	tracker := newConnTracker(t.Context())
-	const count = 5
-	remotes := make([]net.Conn, 0, count)
-	t.Cleanup(func() {
-		for _, remote := range remotes {
-			_ = remote.Close()
-		}
-	})
-	for range count {
-		local, remote := net.Pipe()
-		remotes = append(remotes, remote)
-		_ = trackDial(t, tracker, local)
-	}
-
-	require.Equal(t, count, trackerLen(tracker))
-	require.NoError(t, tracker.Close())
-	require.Equal(t, 0, trackerLen(tracker))
-
-	for i, remote := range remotes {
-		_, err := remote.Read(make([]byte, 1))
-		require.Error(t, err, "remote %d should see the tracked conn close", i)
-	}
-}
-
-func TestConnTrackerUntrackOnClose(t *testing.T) {
-	t.Parallel()
-
-	tracker := newConnTracker(t.Context())
-	local, remote := net.Pipe()
-	defer remote.Close()
-	tracked := trackDial(t, tracker, local)
-	require.Equal(t, 1, trackerLen(tracker))
-
-	require.NoError(t, tracked.Close())
-	require.Equal(t, 0, trackerLen(tracker))
-	require.ErrorIs(t, tracked.Close(), net.ErrClosed)
-}
-
-func TestConnTrackerRejectsLateDialAfterReset(t *testing.T) {
-	t.Parallel()
-	tracker := newConnTracker(t.Context())
-	dial := tracker.BeginDial(t.Context())
-	defer dial.Cancel()
-	require.NoError(t, tracker.Close())
-	local, remote := net.Pipe()
-	defer remote.Close()
-	conn := &closeTrackingConn{Conn: local}
-	tracked, err := dial.Track(conn)
-	require.ErrorIs(t, err, context.Canceled)
-	require.Nil(t, tracked)
-	require.True(t, conn.closed.Load(), "a dial completing after reset must close its connection")
-	require.Zero(t, trackerLen(tracker))
-
-	// The reset must not poison the dials that come after it.
-	next := tracker.BeginDial(t.Context())
-	defer next.Cancel()
-	nextLocal, nextRemote := net.Pipe()
-	defer nextRemote.Close()
-	tracked, err = next.Track(nextLocal)
-	require.NoError(t, err)
-	require.NotNil(t, tracked)
-	require.Equal(t, 1, trackerLen(tracker))
-	require.NoError(t, tracked.Close())
-}
-
-// TestBeginDialIgnoresRequesterCancellation covers what BeginDial is for: the
-// connection is shared by every stream, so it must not die with the request that
-// happened to trigger the dial.
-func TestBeginDialIgnoresRequesterCancellation(t *testing.T) {
-	t.Parallel()
-	tracker := newConnTracker(t.Context())
-	requestCtx, cancelRequest := context.WithCancel(t.Context())
-	dial := tracker.BeginDial(requestCtx)
-	defer dial.Cancel()
-	cancelRequest()
-	require.NoError(t, dial.Context().Err())
-	_, hasDeadline := dial.Context().Deadline()
-	require.False(t, hasDeadline, "the tracker must not impose a deadline of its own")
-
-	// Close aborts the dial through context.AfterFunc, which runs asynchronously;
-	// only Track is required to observe the reset synchronously.
-	require.NoError(t, tracker.Close())
-	require.Eventually(t, func() bool {
-		return errors.Is(dial.Context().Err(), context.Canceled)
-	}, time.Second, time.Millisecond, "Close must abort the dials in flight")
-}
-
 func TestClientCloseClosesActiveConnections(t *testing.T) {
 	t.Parallel()
 
@@ -118,16 +27,14 @@ func TestClientCloseClosesActiveConnections(t *testing.T) {
 	tcpConns := dialer.snapshot()
 	require.NotEmpty(t, tcpConns, "client should have dialed at least one TCP connection")
 	require.Equal(t, len(tcpConns), dialer.liveCount())
-	require.Positive(t, trackerLen(s.client.connTracker))
 
 	// CloseIdleConnections must not drop an HTTP/2 session that still has open streams.
-	s.client.roundTripper.CloseIdleConnections()
+	s.client.CloseIdleConnections()
 	require.Equal(t, len(tcpConns), dialer.liveCount(), "idle close must not drop active connections")
 	assertStreamsStillLive(t, streams)
 
 	require.NoError(t, s.client.Close())
 	require.Equal(t, 0, dialer.liveCount(), "client.Close must close every underlying TCP connection")
-	require.Equal(t, 0, trackerLen(s.client.connTracker))
 	assertStreamsClosed(t, streams)
 }
 
@@ -146,13 +53,11 @@ func TestClientResetConnectionsClosesActiveConnections(t *testing.T) {
 	for i, conn := range oldConns {
 		require.True(t, conn.closed.Load(), "reset must close old TCP connection %d", i)
 	}
-	require.Equal(t, 0, trackerLen(s.client.connTracker))
 	assertStreamsClosed(t, streams)
 
 	newStream := openLiveTCP(t, s.client, []byte("after reset"))
 	t.Cleanup(func() { _ = newStream.Close() })
 	require.Positive(t, dialer.liveCount())
-	require.Positive(t, trackerLen(s.client.connTracker))
 }
 
 func TestClientCloseClosesActiveFakeTLSConnections(t *testing.T) {
@@ -167,7 +72,6 @@ func TestClientCloseClosesActiveFakeTLSConnections(t *testing.T) {
 
 	require.NoError(t, s.client.Close())
 	require.Equal(t, 0, dialer.liveCount())
-	require.Equal(t, 0, trackerLen(s.client.connTracker))
 	assertStreamsClosed(t, streams)
 }
 
@@ -308,22 +212,4 @@ func assertStreamsClosed(t *testing.T, streams []io.Closer) {
 			t.Fatalf("stream %d read still blocked after connections were closed", i)
 		}
 	}
-}
-
-func trackDial(t *testing.T, tracker *connTracker, conn net.Conn) trackedConn {
-	t.Helper()
-	dial := tracker.BeginDial(t.Context())
-	t.Cleanup(dial.Cancel)
-	tracked, err := dial.Track(conn)
-	require.NoError(t, err)
-	return tracked
-}
-
-func trackerLen(tracker *connTracker) int {
-	if tracker == nil {
-		return 0
-	}
-	tracker.access.Lock()
-	defer tracker.access.Unlock()
-	return len(tracker.conns)
 }

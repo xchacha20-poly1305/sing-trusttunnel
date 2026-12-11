@@ -118,15 +118,14 @@ func TestServerUDPConnPreservesClientSource(t *testing.T) {
 	var serverToClient bytes.Buffer
 	conn := &serverUDPConn{
 		udpConn: udpConn{
-			httpConn: httpConn{
+			Conn: &httpConn{
 				writer:    &serverToClient,
+				body:      io.NopCloser(&clientToServer),
 				wrapError: func(err error) error { return err },
-				created:   make(chan struct{}),
 			},
 		},
 		clientSources: make(map[netip.AddrPort]netip.AddrPort),
 	}
-	conn.setUp(io.NopCloser(&clientToServer), nil)
 
 	pkt1 := buf.NewPacket()
 	defer pkt1.Release()

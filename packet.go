@@ -23,7 +23,7 @@ func truncateAppName(name string) string {
 }
 
 type udpConn struct {
-	httpConn
+	net.Conn
 	resolveFunc     func(fqdn string) (netip.Addr, error)
 	readWaitOptions N.ReadWaitOptions
 }
@@ -79,10 +79,6 @@ func (c *clientUDPConn) WaitReadPacket() (buffer *buf.Buffer, destination M.Sock
 }
 
 func (c *clientUDPConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
-	err = c.waitCreated()
-	if err != nil {
-		return M.Socksaddr{}, err
-	}
 	return c.readPacketFromServer(buffer)
 }
 
@@ -110,9 +106,8 @@ func (c *clientUDPConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 func (c *clientUDPConn) readPacketFromServer(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
 	header := buf.NewSize(4 + 16 + 2 + 16 + 2)
 	defer header.Release()
-	_, err = header.ReadFullFrom(c.body, header.Cap())
+	_, err = header.ReadFullFrom(c.Conn, header.Cap())
 	if err != nil {
-		err = c.wrapError(err)
 		return
 	}
 	var length uint32
@@ -126,8 +121,7 @@ func (c *clientUDPConn) readPacketFromServer(buffer *buf.Buffer) (destination M.
 	if payloadLen < 0 {
 		return M.Socksaddr{}, E.New("invalid udp length: ", length)
 	}
-	_, err = buffer.ReadFullFrom(c.body, payloadLen)
-	err = c.wrapError(err)
+	_, err = buffer.ReadFullFrom(c.Conn, payloadLen)
 	return
 }
 
@@ -167,19 +161,13 @@ func (c *clientUDPConn) writePacketToServer(buffer *buf.Buffer, source M.Socksad
 	common.Must(binary.Write(header, binary.BigEndian, uint8(len(c.appName))))
 	common.Must1(header.WriteString(c.appName))
 	if !headerInBuffer {
-		_, err := c.writer.Write(header.Bytes())
+		_, err := c.Conn.Write(header.Bytes())
 		if err != nil {
-			return c.wrapError(err)
+			return err
 		}
 	}
-	_, err := c.writer.Write(buffer.Bytes())
-	if err != nil {
-		return c.wrapError(err)
-	}
-	if c.flusher != nil {
-		c.flusher.Flush()
-	}
-	return nil
+	_, err := c.Conn.Write(buffer.Bytes())
+	return err
 }
 
 var (
@@ -231,10 +219,6 @@ func (s *serverUDPConn) WaitReadPacket() (buffer *buf.Buffer, destination M.Sock
 }
 
 func (s *serverUDPConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
-	err = s.waitCreated()
-	if err != nil {
-		return M.Socksaddr{}, err
-	}
 	return s.readPacketFromClient(buffer)
 }
 
@@ -262,9 +246,8 @@ func (s *serverUDPConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 func (s *serverUDPConn) readPacketFromClient(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
 	header := buf.NewSize(4 + 16 + 2 + 16 + 2 + 1)
 	defer header.Release()
-	_, err = header.ReadFullFrom(s.body, header.Cap())
+	_, err = header.ReadFullFrom(s.Conn, header.Cap())
 	if err != nil {
-		err = s.wrapError(err)
 		return
 	}
 	var length uint32
@@ -281,9 +264,8 @@ func (s *serverUDPConn) readPacketFromClient(buffer *buf.Buffer) (destination M.
 	var appNameLen uint8
 	common.Must(binary.Read(header, binary.BigEndian, &appNameLen))
 	if appNameLen > 0 {
-		err = rw.SkipN(s.body, int(appNameLen))
+		err = rw.SkipN(s.Conn, int(appNameLen))
 		if err != nil {
-			err = s.wrapError(err)
 			return M.Socksaddr{}, err
 		}
 	}
@@ -291,8 +273,7 @@ func (s *serverUDPConn) readPacketFromClient(buffer *buf.Buffer) (destination M.
 	if payloadLen < 0 {
 		return M.Socksaddr{}, E.New("invalid udp length: ", length)
 	}
-	_, err = buffer.ReadFullFrom(s.body, payloadLen)
-	err = s.wrapError(err)
+	_, err = buffer.ReadFullFrom(s.Conn, payloadLen)
 	return
 }
 
@@ -324,17 +305,11 @@ func (s *serverUDPConn) writePacketToClient(buffer *buf.Buffer, source M.Socksad
 	common.Must1(header.Write(clientSource.Addr().AsSlice()))
 	common.Must(binary.Write(header, binary.BigEndian, clientSource.Port()))
 	if !headerInBuffer {
-		_, err := s.writer.Write(header.Bytes())
+		_, err := s.Conn.Write(header.Bytes())
 		if err != nil {
-			return s.wrapError(err)
+			return err
 		}
 	}
-	_, err := s.writer.Write(buffer.Bytes())
-	if err != nil {
-		return s.wrapError(err)
-	}
-	if s.flusher != nil {
-		s.flusher.Flush()
-	}
-	return nil
+	_, err := s.Conn.Write(buffer.Bytes())
+	return err
 }

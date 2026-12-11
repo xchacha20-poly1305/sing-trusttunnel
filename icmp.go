@@ -2,6 +2,7 @@ package trusttunnel
 
 import (
 	"encoding/binary"
+	"net"
 	"net/netip"
 
 	"github.com/sagernet/sing/common"
@@ -9,7 +10,7 @@ import (
 )
 
 type IcmpConn struct {
-	httpConn
+	conn net.Conn
 }
 
 func (i *IcmpConn) WritePing(id uint16, destination netip.Addr, sequenceNumber uint16, ttl uint8, size uint16) error {
@@ -21,19 +22,14 @@ func (i *IcmpConn) WritePing(id uint16, destination netip.Addr, sequenceNumber u
 	common.Must(binary.Write(request, binary.BigEndian, sequenceNumber))
 	common.Must(binary.Write(request, binary.BigEndian, ttl))
 	common.Must(binary.Write(request, binary.BigEndian, size))
-	return common.Error(i.writeFlush(request.Bytes()))
+	return common.Error(i.conn.Write(request.Bytes()))
 }
 
 func (i *IcmpConn) ReadPing() (id uint16, sourceAddress netip.Addr, icmpType uint8, code uint8, sequenceNumber uint16, err error) {
-	err = i.waitCreated()
-	if err != nil {
-		return
-	}
 	response := buf.NewSize(2 + 16 + 1 + 1 + 2)
 	defer response.Release()
-	_, err = response.ReadFullFrom(i.body, response.Cap())
+	_, err = response.ReadFullFrom(i.conn, response.Cap())
 	if err != nil {
-		err = i.wrapError(err)
 		return
 	}
 	common.Must(binary.Read(response, binary.BigEndian, &id))
@@ -47,19 +43,14 @@ func (i *IcmpConn) ReadPing() (id uint16, sourceAddress netip.Addr, icmpType uin
 }
 
 func (i *IcmpConn) Close() error {
-	return i.httpConn.Close()
+	return i.conn.Close()
 }
 
 func (i *IcmpConn) ReadPingRequest() (id uint16, destination netip.Addr, sequenceNumber uint16, ttl uint8, size uint16, err error) {
-	err = i.waitCreated()
-	if err != nil {
-		return
-	}
 	request := buf.NewSize(2 + 16 + 2 + 1 + 2)
 	defer request.Release()
-	_, err = request.ReadFullFrom(i.body, request.Cap())
+	_, err = request.ReadFullFrom(i.conn, request.Cap())
 	if err != nil {
-		err = i.wrapError(err)
 		return
 	}
 	common.Must(binary.Read(request, binary.BigEndian, &id))
@@ -81,5 +72,5 @@ func (i *IcmpConn) WritePingResponse(id uint16, sourceAddress netip.Addr, icmpTy
 	common.Must(binary.Write(response, binary.BigEndian, icmpType))
 	common.Must(binary.Write(response, binary.BigEndian, code))
 	common.Must(binary.Write(response, binary.BigEndian, sequenceNumber))
-	return common.Error(i.writeFlush(response.Bytes()))
+	return common.Error(i.conn.Write(response.Bytes()))
 }
