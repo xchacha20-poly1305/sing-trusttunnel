@@ -12,7 +12,6 @@ import (
 	N "github.com/sagernet/sing/common/network"
 
 	"github.com/xchacha20-poly1305/sing-trusttunnel"
-	"golang.org/x/net/http2"
 )
 
 func parseServerConfig(path string) (*ServerOptions, error) {
@@ -39,7 +38,7 @@ func runServer() (err error) {
 	tlsConfig := &TLSConfig{
 		config: &stdTLS.Config{
 			Certificates: []stdTLS.Certificate{certificate},
-			NextProtos:   []string{http2.NextProtoTLS},
+			NextProtos:   []string{"h2"},
 			ServerName:   options.ServerName,
 		},
 	}

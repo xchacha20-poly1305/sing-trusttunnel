@@ -7,7 +7,6 @@ require (
 	github.com/sagernet/sing v0.9.7-0.20261130041551-abc96ebc087c
 	github.com/sagernet/sing-quic v0.7.2-0.20261130062013-fc401f541d5e
 	github.com/stretchr/testify v1.12.1
-	golang.org/x/net v0.63.0
 )
 
 require (
@@ -18,6 +17,7 @@ require (
 	go.yaml.in/yaml/v3 v3.0.6 // indirect
 	golang.org/x/crypto v0.59.0 // indirect
 	golang.org/x/exp v0.0.0-20261124000051-d6646c509b6d // indirect
+	golang.org/x/net v0.63.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
 )

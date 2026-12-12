@@ -16,8 +16,6 @@ import (
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/ntp"
 	"github.com/sagernet/sing/common/tls"
-
-	"golang.org/x/net/http2"
 )
 
 type transportClient interface {
@@ -117,12 +115,12 @@ func NewClient(options ClientOptions) (client *Client, err error) {
 		}
 	} else {
 		if len(nextProtos) == 0 {
-			nextProtos = []string{http2.NextProtoTLS}
+			nextProtos = []string{"h2"}
 			options.TLSConfig.SetNextProtos(nextProtos)
-		} else if !slices.Contains(nextProtos, http2.NextProtoTLS) {
+		} else if !slices.Contains(nextProtos, "h2") {
 			return nil, E.New("require alpn h2")
 		}
-		client.transport = newHTTP2Client(func(ctx context.Context) (net.Conn, error) {
+		client.transport = newHTTP2Client(client.server.String(), func(ctx context.Context) (net.Conn, error) {
 			return client.dialTLS(ctx, options.TLSConfig)
 		})
 	}
@@ -141,7 +139,7 @@ func (c *Client) dialTLS(ctx context.Context, tlsConfig tls.Config) (net.Conn, e
 		_ = conn.Close()
 		return nil, err
 	}
-	if alpn := tlsConn.ConnectionState().NegotiatedProtocol; alpn != http2.NextProtoTLS {
+	if alpn := tlsConn.ConnectionState().NegotiatedProtocol; alpn != "h2" {
 		_ = tlsConn.Close()
 		return nil, E.New("unexpected negotiated protocol: ", alpn)
 	}

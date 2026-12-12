@@ -25,7 +25,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/net/http2"
 )
 
 // testClientTLSConfig wraps *stdtls.Config to satisfy singtls.Config.
@@ -138,7 +137,7 @@ func (c *fakeTLSConn) HandshakeContext(context.Context) error { return nil }
 func (c *fakeTLSConn) ConnectionState() stdtls.ConnectionState {
 	negotiatedProtocol := c.negotiatedProtocol
 	if negotiatedProtocol == "" {
-		negotiatedProtocol = http2.NextProtoTLS
+		negotiatedProtocol = "h2"
 	}
 	return stdtls.ConnectionState{
 		NegotiatedProtocol: negotiatedProtocol,
@@ -199,7 +198,7 @@ func generateTestTLSPair(t *testing.T) (serverStd, clientStd *stdtls.Config) {
 	tlsCert := stdtls.Certificate{Certificate: [][]byte{certDER}, PrivateKey: key}
 	serverStd = &stdtls.Config{
 		Certificates: []stdtls.Certificate{tlsCert},
-		NextProtos:   []string{http2.NextProtoTLS},
+		NextProtos:   []string{"h2"},
 	}
 	clientStd = &stdtls.Config{
 		RootCAs:    pool,

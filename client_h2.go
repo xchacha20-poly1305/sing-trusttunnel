@@ -11,8 +11,6 @@ import (
 	"github.com/sagernet/sing/common/baderror"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/pipe"
-
-	"golang.org/x/net/http2"
 )
 
 type dialOffer struct {
@@ -20,10 +18,9 @@ type dialOffer struct {
 	err  error
 }
 
-//goland:noinspection GoDeprecation
 type http2Client struct {
-	transport *http2.Transport //nolint:staticcheck // Used by both legacy NewClientConn and badlinkname transport init.
-	dial      func(ctx context.Context) (net.Conn, error)
+	transport *http.Transport
+	server    string
 	access    sync.Mutex
 	sessions  []*http2Session
 	dialing   *dialOffer
@@ -32,17 +29,22 @@ type http2Client struct {
 
 type http2Session struct {
 	client     *http2Client
-	clientConn *http2ClientConn
+	clientConn *http.ClientConn
 	streams    int
 }
 
-func newHTTP2Client(dial func(ctx context.Context) (net.Conn, error)) *http2Client {
-	//goland:noinspection GoDeprecation
+func newHTTP2Client(server string, dial func(ctx context.Context) (net.Conn, error)) *http2Client {
+	protocols := new(http.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
 	return &http2Client{
-		transport: &http2.Transport{ //nolint:staticcheck // Used by both legacy NewClientConn and badlinkname transport init.
-			DisableCompression: true, //nolint:staticcheck
+		transport: &http.Transport{
+			Protocols:          protocols,
+			DisableCompression: true,
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return dial(ctx)
+			},
 		},
-		dial: dial,
+		server: server,
 	}
 }
 
@@ -54,7 +56,7 @@ func (c *http2Client) acquire(ctx context.Context) (*http2Session, error) {
 			if reserved != nil {
 				return false
 			}
-			if session.clientConn.reserveNewRequest() {
+			if session.clientConn.Reserve() == nil {
 				reserved = session
 				return false
 			}
@@ -89,15 +91,7 @@ func (c *http2Client) acquire(ctx context.Context) (*http2Session, error) {
 }
 
 func (c *http2Client) dialSession(ctx context.Context, offer *dialOffer) (*http2Session, error) {
-	conn, err := c.dial(ctx)
-	var clientConn *http2ClientConn
-	if err == nil {
-		clientConn, err = newHTTP2ClientConn(c.transport, conn)
-		if err != nil {
-			_ = conn.Close()
-			err = E.Cause(err, "create HTTP/2 connection")
-		}
-	}
+	clientConn, err := c.transport.NewClientConn(ctx, "http", c.server)
 	c.access.Lock()
 	defer c.access.Unlock()
 	defer close(offer.done)
@@ -116,7 +110,7 @@ func (c *http2Client) dialSession(ctx context.Context, offer *dialOffer) (*http2
 		_ = clientConn.Close()
 		return nil, net.ErrClosed
 	}
-	clientConn.reserveNewRequest()
+	_ = clientConn.Reserve()
 	session := &http2Session{client: c, clientConn: clientConn, streams: 1}
 	c.sessions = append(c.sessions, session)
 	return session, nil
@@ -190,7 +184,7 @@ func (c *http2Client) OpenStream(ctx context.Context, request *http.Request, onR
 		onClose:     func() { c.release(session, keepSession) },
 	}
 	go func() {
-		response, err := session.clientConn.roundTrip(request.WithContext(streamCtx))
+		response, err := session.clientConn.RoundTrip(request.WithContext(streamCtx))
 		if err == nil && response.StatusCode != http.StatusOK {
 			_ = response.Body.Close()
 			err = E.New("unexpected status code: ", response.StatusCode)
@@ -216,7 +210,7 @@ func (c *http2Client) RoundTrip(ctx context.Context, request *http.Request) (*ht
 	}
 	keepSession := keepSessionFromContext(ctx)
 	defer c.release(session, keepSession)
-	response, err := session.clientConn.roundTrip(request.WithContext(ctx))
+	response, err := session.clientConn.RoundTrip(request.WithContext(ctx))
 	if err != nil {
 		return nil, baderror.WrapH2(err)
 	}

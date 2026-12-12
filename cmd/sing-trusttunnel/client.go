@@ -18,7 +18,6 @@ import (
 	"github.com/sagernet/sing/protocol/socks"
 
 	"github.com/xchacha20-poly1305/sing-trusttunnel"
-	"golang.org/x/net/http2"
 )
 
 func parseClientConfig(path string) (*ClientOptions, error) {
@@ -44,7 +43,7 @@ func runClient() error {
 	if options.QUIC {
 		alpn = []string{http3.NextProtoH3}
 	} else {
-		alpn = []string{http2.NextProtoTLS}
+		alpn = []string{"h2"}
 	}
 	tlsConfig := &TLSConfig{
 		config: &stdTLS.Config{
