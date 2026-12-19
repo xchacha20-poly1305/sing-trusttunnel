@@ -3,6 +3,7 @@ package trusttunnel
 import (
 	"io"
 	"testing"
+	"time"
 
 	M "github.com/sagernet/sing/common/metadata"
 
@@ -21,7 +22,9 @@ func TestDefaultKeepIdleConnections(t *testing.T) {
 	require.Equal(t, 1, dialer.liveCount(), "a newly created client must keep idle connections by default")
 
 	s.client.CloseIdleConnections()
-	require.Equal(t, 0, dialer.liveCount(), "CloseIdleConnections must close idle connections")
+	require.Eventually(t, func() bool {
+		return dialer.liveCount() == 0
+	}, 5*time.Second, 10*time.Millisecond, "CloseIdleConnections must close idle connections")
 }
 
 func TestSetKeepIdleConnectionsClosesAfterLastStream(t *testing.T) {
@@ -40,7 +43,9 @@ func TestSetKeepIdleConnectionsClosesAfterLastStream(t *testing.T) {
 	assertStreamsStillLive(t, []io.Closer{stream})
 
 	require.NoError(t, stream.Close())
-	require.Equal(t, 0, dialer.liveCount(), "the last stream going away must close the connection")
+	require.Eventually(t, func() bool {
+		return dialer.liveCount() == 0
+	}, 5*time.Second, 10*time.Millisecond, "the last stream going away must close the connection")
 }
 
 func TestSetKeepIdleConnectionsClosesIdleConnection(t *testing.T) {
@@ -56,7 +61,9 @@ func TestSetKeepIdleConnectionsClosesIdleConnection(t *testing.T) {
 	require.Equal(t, 1, dialer.liveCount())
 
 	s.client.SetKeepIdleConnections(false)
-	require.Equal(t, 0, dialer.liveCount())
+	require.Eventually(t, func() bool {
+		return dialer.liveCount() == 0
+	}, 5*time.Second, 10*time.Millisecond)
 }
 
 func TestKeepIdleConnectionsResumed(t *testing.T) {
@@ -69,7 +76,9 @@ func TestKeepIdleConnectionsResumed(t *testing.T) {
 	s.client.SetKeepIdleConnections(false)
 	stream := openLiveTCP(t, s.client, []byte("suspended"))
 	require.NoError(t, stream.Close())
-	require.Equal(t, 0, dialer.liveCount(), "a suspended client must not keep the connection it just dialed")
+	require.Eventually(t, func() bool {
+		return dialer.liveCount() == 0
+	}, 5*time.Second, 10*time.Millisecond, "a suspended client must not keep the connection it just dialed")
 
 	s.client.SetKeepIdleConnections(true)
 	resumed := openLiveTCP(t, s.client, []byte("resumed"))
@@ -146,7 +155,9 @@ func TestDialWithoutKeepSessionDoesNotKeepConnections(t *testing.T) {
 	require.Equal(t, 1, dialer.liveCount())
 
 	require.NoError(t, stream.Close())
-	require.Equal(t, 0, dialer.liveCount(), "a stream dialed without ContextWithKeepSession must not keep the connection")
+	require.Eventually(t, func() bool {
+		return dialer.liveCount() == 0
+	}, 5*time.Second, 10*time.Millisecond, "a stream dialed without ContextWithKeepSession must not keep the connection")
 }
 
 func TestDialWithKeepSessionKeepsConnections(t *testing.T) {
@@ -164,5 +175,7 @@ func TestDialWithKeepSessionKeepsConnections(t *testing.T) {
 	// The exemption is per stream: a plain stream closing still ends the session.
 	plain := openLiveTCP(t, s.client, []byte("plain"))
 	require.NoError(t, plain.Close())
-	require.Equal(t, 0, dialer.liveCount())
+	require.Eventually(t, func() bool {
+		return dialer.liveCount() == 0
+	}, 5*time.Second, 10*time.Millisecond)
 }

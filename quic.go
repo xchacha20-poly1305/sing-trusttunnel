@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/url"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -36,6 +37,8 @@ func (c *Client) newHTTP3Client(tlsConfig tls.Config, congestionControlName stri
 	return &http3Client{
 		detour:     c.detour,
 		server:     c.server,
+		auth:       c.auth,
+		userAgents: c.userAgents,
 		tlsConfig:  tlsConfig,
 		quicConfig: quicConfig,
 		transport: &http3.Transport{
@@ -46,9 +49,17 @@ func (c *Client) newHTTP3Client(tlsConfig tls.Config, congestionControlName stri
 	}, nil
 }
 
+type dialOffer struct {
+	done   chan struct{}
+	cancel context.CancelFunc
+	err    error
+}
+
 type http3Client struct {
 	detour            N.Dialer
 	server            M.Socksaddr
+	auth              string
+	userAgents        ClientUserAgents
 	tlsConfig         tls.Config
 	quicConfig        *quic.Config
 	transport         *http3.Transport
@@ -76,10 +87,13 @@ func (c *http3Client) acquire(ctx context.Context) (*http3Conn, error) {
 		}
 		offer := c.dialing
 		if offer == nil {
-			offer = &dialOffer{done: make(chan struct{})}
+			dialCtx, cancel := context.WithCancel(ctx)
+			offer = &dialOffer{done: make(chan struct{}), cancel: cancel}
 			c.dialing = offer
 			c.access.Unlock()
-			return c.dialConn(ctx, offer)
+			conn, err := c.dialConn(dialCtx, offer)
+			cancel()
+			return conn, err
 		}
 		c.access.Unlock()
 		select {
@@ -112,22 +126,22 @@ func (c *http3Client) dialConn(ctx context.Context, offer *dialOffer) (*http3Con
 		}
 	}
 	c.access.Lock()
-	defer c.access.Unlock()
 	defer close(offer.done)
-	current := c.dialing == offer
-	if current {
-		c.dialing = nil
-	}
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+	if c.dialing != offer {
+		c.access.Unlock()
+		if quicConn != nil {
+			_ = quicConn.CloseWithError(0, "")
 		}
-		offer.err = err
-		return nil, err
+		offer.err = net.ErrClosed
+		return nil, offer.err
 	}
-	if !current {
-		_ = quicConn.CloseWithError(0, "")
-		return nil, net.ErrClosed
+	defer c.access.Unlock()
+	c.dialing = nil
+	if err != nil {
+		if ctx.Err() == nil {
+			offer.err = err
+		}
+		return nil, err
 	}
 	c.conn = &http3Conn{ClientConn: c.transport.NewClientConn(quicConn), streams: 1}
 	return c.conn, nil
@@ -172,7 +186,32 @@ func (c *http3Client) openRequestStream(ctx context.Context, keepSession bool) (
 	}
 }
 
-func (c *http3Client) OpenStream(ctx context.Context, request *http.Request, onResponse func()) (net.Conn, error) {
+func (c *http3Client) buildRequest(host, userAgent string) *http.Request {
+	header := make(http.Header, 2)
+	header.Add("User-Agent", userAgent)
+	header.Add("Proxy-Authorization", c.auth)
+	return &http.Request{
+		Method: http.MethodConnect,
+		URL: &url.URL{
+			Scheme: "https",
+			Host:   c.server.String(),
+		},
+		Header: header,
+		Host:   host,
+	}
+}
+
+func (c *http3Client) OpenStream(ctx context.Context, kind streamKind, authority string, onResponse func()) (net.Conn, error) {
+	var userAgent string
+	switch kind {
+	case streamKindTCP:
+		userAgent = c.userAgents.TCPUserAgent
+	case streamKindUDP:
+		userAgent = c.userAgents.UDPUserAgent
+	case streamKindICMP:
+		userAgent = c.userAgents.ICMPUserAgent
+	}
+	request := c.buildRequest(authority, userAgent)
 	keepSession := keepSessionFromContext(ctx)
 	conn, reqStream, err := c.openRequestStream(ctx, keepSession)
 	if err != nil {
@@ -213,16 +252,17 @@ func (c *http3Client) OpenStream(ctx context.Context, request *http.Request, onR
 	return stream, nil
 }
 
-func (c *http3Client) RoundTrip(ctx context.Context, request *http.Request) (*http.Response, error) {
+func (c *http3Client) HealthCheck(ctx context.Context) error {
 	keepSession := keepSessionFromContext(ctx)
 	conn, reqStream, err := c.openRequestStream(ctx, keepSession)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	stop := context.AfterFunc(ctx, func() {
 		reqStream.CancelRead(0)
 		reqStream.CancelWrite(0)
 	})
+	request := c.buildRequest(HealthCheckMagicAddress, c.userAgents.HealthCheckUserAgent)
 	err = reqStream.SendRequestHeader(request)
 	var response *http.Response
 	if err == nil {
@@ -239,13 +279,17 @@ func (c *http3Client) RoundTrip(ctx context.Context, request *http.Request) (*ht
 		_ = reqStream.Close()
 		c.release(conn, keepSession)
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return ctx.Err()
 		}
-		return nil, qtls.WrapError(err)
+		return qtls.WrapError(err)
 	}
+	_ = response.Body.Close()
 	_ = reqStream.Close()
 	c.release(conn, keepSession)
-	return response, nil
+	if response.StatusCode != http.StatusOK {
+		return E.New("unexpected status code: ", response.StatusCode)
+	}
+	return nil
 }
 
 func (c *http3Client) SetKeepIdleConnections(keep bool) {
@@ -266,11 +310,16 @@ func (c *http3Client) CloseIdleConnections() {
 
 func (c *http3Client) ResetConnections() {
 	c.access.Lock()
-	defer c.access.Unlock()
+	offer := c.dialing
 	c.dialing = nil
-	if c.conn != nil {
-		_ = c.conn.CloseWithError(0, "")
-		c.conn = nil
+	conn := c.conn
+	c.conn = nil
+	c.access.Unlock()
+	if offer != nil {
+		offer.cancel()
+	}
+	if conn != nil {
+		_ = conn.CloseWithError(0, "")
 	}
 }
 

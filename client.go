@@ -3,9 +3,7 @@ package trusttunnel
 import (
 	"context"
 	"net"
-	"net/http"
 	"net/netip"
-	"net/url"
 	"runtime"
 	"slices"
 	"time"
@@ -18,9 +16,17 @@ import (
 	"github.com/sagernet/sing/common/tls"
 )
 
+type streamKind uint8
+
+const (
+	streamKindTCP streamKind = iota
+	streamKindUDP
+	streamKindICMP
+)
+
 type transportClient interface {
-	OpenStream(ctx context.Context, request *http.Request, onResponse func()) (net.Conn, error)
-	RoundTrip(ctx context.Context, request *http.Request) (*http.Response, error)
+	OpenStream(ctx context.Context, kind streamKind, authority string, onResponse func()) (net.Conn, error)
+	HealthCheck(ctx context.Context) error
 	SetKeepIdleConnections(keep bool)
 	CloseIdleConnections()
 	ResetConnections()
@@ -118,11 +124,16 @@ func NewClient(options ClientOptions) (client *Client, err error) {
 			nextProtos = []string{"h2"}
 			options.TLSConfig.SetNextProtos(nextProtos)
 		} else if !slices.Contains(nextProtos, "h2") {
+			client.cancel()
 			return nil, E.New("require alpn h2")
 		}
-		client.transport = newHTTP2Client(client.server.String(), func(ctx context.Context) (net.Conn, error) {
+		client.transport, err = newHTTP2Client(client.auth, client.userAgents, func(ctx context.Context) (net.Conn, error) {
 			return client.dialTLS(ctx, options.TLSConfig)
 		})
+		if err != nil {
+			client.cancel()
+			return nil, err
+		}
 	}
 	client.healthCheck = newHealthCheckScheduler(client, options.HealthCheck)
 	client.healthCheck.Start()
@@ -146,29 +157,12 @@ func (c *Client) dialTLS(ctx context.Context, tlsConfig tls.Config) (net.Conn, e
 	return tlsConn, nil
 }
 
-func (c *Client) buildRequest(host, userAgent string) *http.Request {
-	header := make(http.Header)
-	header.Add("User-Agent", userAgent)
-	header.Add("Proxy-Authorization", c.auth)
-	return &http.Request{
-		Method: http.MethodConnect,
-		URL: &url.URL{
-			Scheme: "https",
-			Host:   c.server.String(),
-		},
-		Header: header,
-		Host:   host,
-	}
-}
-
 func (c *Client) Dial(ctx context.Context, destination M.Socksaddr) (net.Conn, error) {
-	request := c.buildRequest(destination.String(), c.userAgents.TCPUserAgent)
-	return c.transport.OpenStream(ctx, request, c.healthCheck.Postpone)
+	return c.transport.OpenStream(ctx, streamKindTCP, destination.String(), c.healthCheck.Postpone)
 }
 
 func (c *Client) ListenPacket(ctx context.Context) (net.PacketConn, error) {
-	request := c.buildRequest(UDPMagicAddress, c.userAgents.UDPUserAgent)
-	stream, err := c.transport.OpenStream(ctx, request, c.healthCheck.Postpone)
+	stream, err := c.transport.OpenStream(ctx, streamKindUDP, UDPMagicAddress, c.healthCheck.Postpone)
 	if err != nil {
 		return nil, err
 	}
@@ -182,8 +176,7 @@ func (c *Client) ListenPacket(ctx context.Context) (net.PacketConn, error) {
 }
 
 func (c *Client) ListenICMP(ctx context.Context) (*IcmpConn, error) {
-	request := c.buildRequest(ICMPMagicAddress, c.userAgents.ICMPUserAgent)
-	stream, err := c.transport.OpenStream(ctx, request, c.healthCheck.Postpone)
+	stream, err := c.transport.OpenStream(ctx, streamKindICMP, ICMPMagicAddress, c.healthCheck.Postpone)
 	if err != nil {
 		return nil, err
 	}
@@ -216,14 +209,5 @@ func (c *Client) CloseIdleConnections() {
 
 func (c *Client) HealthCheck(ctx context.Context) error {
 	defer c.healthCheck.Postpone()
-	request := c.buildRequest(HealthCheckMagicAddress, c.userAgents.HealthCheckUserAgent)
-	response, err := c.transport.RoundTrip(ctx, request)
-	if err != nil {
-		return err
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return E.New("unexpected status code: ", response.StatusCode)
-	}
-	return nil
+	return c.transport.HealthCheck(ctx)
 }
