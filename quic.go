@@ -390,6 +390,10 @@ func (c *http3StreamConn) CloseWrite() error {
 	return c.stream.Close()
 }
 
+func (c *http3StreamConn) NotifyClose(callback func()) {
+	context.AfterFunc(c.stream.Context(), callback)
+}
+
 func (c *http3StreamConn) Close() error {
 	if c.closed.Swap(true) {
 		return nil

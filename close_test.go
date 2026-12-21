@@ -75,6 +75,64 @@ func TestClientCloseClosesActiveFakeTLSConnections(t *testing.T) {
 	assertStreamsClosed(t, streams)
 }
 
+func TestHTTP2StreamNotifyClose(t *testing.T) {
+	t.Parallel()
+
+	type closeNotifier interface {
+		NotifyClose(func())
+	}
+
+	dialer := newTrackingDialer()
+	s := newTestSetupWith(t, &fakeTLSConfig{}, &fakeTLSConfig{}, dialer)
+
+	// Half-close followed by peer END_STREAM triggers NotifyClose.
+	stream := openLiveTCP(t, s.client, []byte("ping"))
+	notifier, isNotifier := stream.(closeNotifier)
+	require.True(t, isNotifier, "HTTP/2 stream must implement NotifyClose")
+
+	notified := make(chan struct{}, 1)
+	notifier.NotifyClose(func() {
+		notified <- struct{}{}
+	})
+	select {
+	case <-notified:
+		t.Fatal("NotifyClose fired while stream is still open")
+	default:
+	}
+
+	require.NoError(t, stream.(N.WriteCloser).CloseWrite())
+	_, err := io.ReadAll(stream)
+	require.NoError(t, err)
+
+	select {
+	case <-notified:
+	case <-time.After(2 * time.Second):
+		t.Fatal("NotifyClose did not fire after both directions ended")
+	}
+
+	// Registering on an already-ended stream invokes the callback immediately.
+	immediate := false
+	notifier.NotifyClose(func() {
+		immediate = true
+	})
+	require.True(t, immediate, "NotifyClose must invoke callback immediately when already closed")
+	require.NoError(t, stream.Close())
+
+	// Session reset also triggers NotifyClose on active streams.
+	stream2 := openLiveTCP(t, s.client, []byte("pong"))
+	t.Cleanup(func() { _ = stream2.Close() })
+	notified2 := make(chan struct{}, 1)
+	stream2.(closeNotifier).NotifyClose(func() {
+		notified2 <- struct{}{}
+	})
+	s.client.ResetConnections()
+	select {
+	case <-notified2:
+	case <-time.After(2 * time.Second):
+		t.Fatal("NotifyClose did not fire after connection reset")
+	}
+}
+
 type trackingDialer struct {
 	inner  N.Dialer
 	access sync.Mutex

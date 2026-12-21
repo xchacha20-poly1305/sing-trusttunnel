@@ -90,3 +90,35 @@ func TestSetKeepIdleConnectionsClosesQUICConnection(t *testing.T) {
 		return dialer.liveCount() == 0
 	}, 5*time.Second, 10*time.Millisecond, "suspending must close the idle QUIC connection")
 }
+
+func TestHTTP3StreamNotifyClose(t *testing.T) {
+	t.Parallel()
+
+	type closeNotifier interface {
+		NotifyClose(func())
+	}
+
+	dialer := newTrackingDialer()
+	s := newQUICTestSetup(t, dialer)
+
+	stream := openLiveTCP(t, s.client, []byte("ping"))
+	notifier, isNotifier := stream.(closeNotifier)
+	require.True(t, isNotifier, "HTTP/3 stream must implement NotifyClose")
+
+	notified := make(chan struct{}, 1)
+	notifier.NotifyClose(func() {
+		notified <- struct{}{}
+	})
+	select {
+	case <-notified:
+		t.Fatal("NotifyClose fired while QUIC stream is still open")
+	default:
+	}
+
+	require.NoError(t, stream.Close())
+	select {
+	case <-notified:
+	case <-time.After(2 * time.Second):
+		t.Fatal("NotifyClose did not fire after QUIC stream close")
+	}
+}
